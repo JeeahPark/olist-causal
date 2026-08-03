@@ -170,9 +170,11 @@ ax.hist(d.loc[d.late == 0, "ps"], bins=50, alpha=0.6, density=True, label="정�
 ax.hist(d.loc[d.late == 1, "ps"], bins=50, alpha=0.6, density=True, label="지연")
 ax.set_xlabel("propensity score")
 ax.legend()
+plt.rcParams["font.family"] = "AppleGothic"
+plt.rcParams["axes.unicode_minus"] = False  # 마이너스 기호 깨짐 방지
 plt.tight_layout()
 plt.show()
-
+plt.savefig("figures/overlap.png", dpi=150)
 print((d.ps < 0.01).sum(), "건이 ps < 0.01")
 
 
@@ -244,3 +246,107 @@ dml.fit(y, t, X=None, W=W)
 print(dml.ate_inference())
 
 # %%
+d2 = d.copy()
+d2["bucket"] = pd.cut(
+    d2.delay_days,
+    bins=[-9999, 0, 1, 3, 7, 14, 30, 9999],
+    labels=["정시", "1일", "2-3일", "4-7일", "8-14일", "15-30일", "30일+"],
+)
+
+m_dose = smf.ols(
+    "review_score ~ C(bucket, Treatment('정시')) + promised_days + same_state"
+    " + n_items + n_sellers + log_price + log_freight + log_weight"
+    " + C(customer_state) + C(seller_state) + C(cat) + C(month)",
+    data=d2,
+).fit(cov_type="HC1")
+
+coef = m_dose.params.filter(like="bucket")
+se = m_dose.bse.filter(like="bucket")
+res = pd.DataFrame(
+    {
+        "효과": coef.values,
+        "95% 하한": (coef - 1.96 * se).values,
+        "95% 상한": (coef + 1.96 * se).values,
+        "n": d2.bucket.value_counts()
+        .reindex(["1일", "2-3일", "4-7일", "8-14일", "15-30일", "30일+"])
+        .values,
+    },
+    index=["1일", "2-3일", "4-7일", "8-14일", "15-30일", "30일+"],
+)
+print(res.round(3))
+
+# %%
+print(
+    duckdb.sql("""
+    select order_status, count(*) as n
+    from 'data/olist_orders_dataset.csv'
+    group by 1 order by 2 desc
+""").df()
+)
+
+print(
+    duckdb.sql("""
+    select order_status,
+           avg(date_diff('day', order_estimated_delivery_date,
+                                coalesce(order_delivered_customer_date,
+                                         date '2018-10-17'))) as avg_overdue,
+           count(*) as n
+    from 'data/olist_orders_dataset.csv'
+    where order_status in ('canceled', 'unavailable', 'shipped')
+    group by 1
+""").df()
+)
+
+# %%
+print(
+    duckdb.sql("""
+    select o.order_status, count(*) as n, avg(r.review_score) as avg_score
+    from 'data/olist_orders_dataset.csv' o
+    join 'data/olist_order_reviews_dataset.csv' r using (order_id)
+    where o.order_status <> 'delivered'
+    group by 1 order by 2 desc
+""").df()
+)
+
+# %%
+missing = duckdb.sql("""
+    select r.review_score
+    from 'data/olist_orders_dataset.csv' o
+    join 'data/olist_order_reviews_dataset.csv' r using (order_id)
+    where o.order_status <> 'delivered'
+    qualify row_number() over (
+        partition by o.order_id order by r.review_creation_date desc) = 1
+""").df()
+
+y1 = np.r_[d.loc[d.late == 1, "review_score"].values, missing.review_score.values]
+y0 = d.loc[d.late == 0, "review_score"].values
+
+print(
+    f"관측 naive ATE      : {d.loc[d.late == 1, 'review_score'].mean() - y0.mean():+.3f}"
+)
+print(f"경계 (미배송=지연 처리) : {y1.mean() - y0.mean():+.3f}")
+print(f"추가된 표본          : {len(missing):,}건")
+
+
+# %%
+import matplotlib.pyplot as plt
+
+plt.rcParams["font.family"] = "AppleGothic"
+plt.rcParams["axes.unicode_minus"] = False  # 마이너스 기호 깨짐 방지
+
+fig, ax = plt.subplots(figsize=(7, 4))
+ax.errorbar(
+    range(len(res)),
+    res["효과"],
+    yerr=[res["효과"] - res["95% 하한"], res["95% 상한"] - res["효과"]],
+    fmt="o-",
+    capsize=4,
+)
+ax.axhline(0, color="gray", lw=0.8)
+ax.set_xticks(range(len(res)))
+ax.set_xticklabels(res.index)
+ax.set_ylabel("Change in review score")
+ax.set_xlabel("Delay bucket")
+ax.set_xticklabels(["1d", "2-3d", "4-7d", "8-14d", "15-30d", "30d+"])
+plt.tight_layout()
+plt.savefig("figures/dose_response.png", dpi=150)
